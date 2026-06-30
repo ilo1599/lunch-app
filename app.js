@@ -496,15 +496,31 @@
      makes at most one lookup per address. Lookups are serialised and spaced out
      to respect Nominatim's usage policy (<= 1 request/second). */
   var geoInFlight = {}; // spot id -> true while its lookup is running
+  var geoFailed = {};   // spot id -> true after a failed lookup (this page load only)
   var geoBusy = false;  // only one lookup at a time
 
+  // A spot needs geocoding if it has an address but no coordinates yet. Failures
+  // are remembered only for this page load, so a later visit can try again
+  // (e.g. after a transient Nominatim hiccup or once the lookup is improved).
   function needsGeo(s) {
-    return !!(s && s.address && s.geoAddr !== s.address && !geoInFlight[s.id]);
+    return !!(s && s.address && !hasGeo(s) && !geoInFlight[s.id] && !geoFailed[s.id]);
   }
-  function geocodeAddress(address) {
-    var q = address;
-    if (!/rotterdam/i.test(q)) q += ", Rotterdam";
-    if (!/netherlands|nederland/i.test(q)) q += ", Netherlands";
+  // Build up to two query variants. A Dutch postcode embedded mid-address
+  // (e.g. "Street 2A, 3014 AP Rotterdam") breaks Nominatim's free-form search,
+  // so the fallback strips the postcode.
+  function buildGeoQueries(address) {
+    function decorate(q) {
+      if (!/rotterdam/i.test(q)) q += ", Rotterdam";
+      if (!/netherlands|nederland/i.test(q)) q += ", Netherlands";
+      return q;
+    }
+    var queries = [decorate(address)];
+    var stripped = address.replace(/\b\d{4}\s?[A-Za-z]{2}\b/g, " ")
+      .replace(/\s*,\s*,/g, ", ").replace(/\s{2,}/g, " ").replace(/\s*,\s*$/, "").trim();
+    if (stripped && stripped.toLowerCase() !== address.toLowerCase()) queries.push(decorate(stripped));
+    return queries;
+  }
+  function geocodeOnce(q) {
     var url = "https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=nl&q=" + encodeURIComponent(q);
     return fetch(url, { headers: { "Accept": "application/json" } })
       .then(function (r) { return r.ok ? r.json() : []; })
@@ -517,6 +533,15 @@
       })
       .catch(function () { return null; });
   }
+  function geocodeAddress(address) {
+    return buildGeoQueries(address).reduce(function (p, q, idx) {
+      return p.then(function (found) {
+        if (found) return found;
+        var wait = idx === 0 ? 0 : 700; // small gap before the fallback query
+        return new Promise(function (res) { setTimeout(res, wait); }).then(function () { return geocodeOnce(q); });
+      });
+    }, Promise.resolve(null));
+  }
   function processGeoQueue() {
     if (geoBusy || !store || !store.setGeo) return;
     var next = null;
@@ -526,9 +551,8 @@
     geoInFlight[next.id] = true;
     var id = next.id, addr = next.address;
     geocodeAddress(addr).then(function (coords) {
-      // Save coords (or null when not found) plus the address we resolved, so we
-      // never look the same address up twice.
-      return store.setGeo(id, { lat: coords ? coords.lat : null, lng: coords ? coords.lng : null, geoAddr: addr });
+      if (coords) return store.setGeo(id, { lat: coords.lat, lng: coords.lng, geoAddr: addr });
+      geoFailed[id] = true; // give up for this page load; a later visit may succeed
     }).then(function () {
       delete geoInFlight[id]; geoBusy = false;
       setTimeout(processGeoQueue, 1200); // be polite to Nominatim
