@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="Rank lunch spots in Rotterdam and let the roulette pick where your team eats today." />
+  <meta name="theme-color" content="#ff6b4a" />
+  <title>Rotterdam Lunch Roulette 🍽️</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E🍽️%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Decorative animated background blobs -->
+  <div class="bg-decor" aria-hidden="true">
+    <span class="blob blob--1"></span>
+    <span class="blob blob--2"></span>
+    <span class="blob blob--3"></span>
+  </div>
+
+  <header class="site-header">
+    <div class="brand">
+      <span class="brand__logo" aria-hidden="true">🍽️</span>
+      <div class="brand__text">
+        <h1 class="brand__title">Lunch Roulette</h1>
+        <p class="brand__subtitle">Rank &amp; randomise the best lunch spots in Rotterdam</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button id="userPill" class="user-pill" type="button" title="Set or change your name">
+        <span class="user-pill__avatar" id="userAvatar" aria-hidden="true">?</span>
+        <span class="user-pill__name" id="userName">Set your name</span>
+      </button>
+      <button id="exportBtn" class="icon-btn" type="button" title="Export your spots to a file" aria-label="Export spots">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      </button>
+      <button id="importBtn" class="icon-btn" type="button" title="Import spots from a file" aria-label="Import spots">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      </button>
+      <input id="importFile" type="file" accept="application/json" hidden />
+      <button id="themeToggle" class="icon-btn" type="button" title="Toggle light / dark" aria-label="Toggle colour theme">
+        <svg class="icon-sun" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Hero / randomiser -->
+    <section class="hero">
+      <div class="hero__copy">
+        <h2 class="hero__title">Can't decide where to eat?</h2>
+        <p class="hero__text">Add the team's favourite spots, rate them with stars, then spin the wheel and let fate choose lunch.</p>
+        <div class="hero__cta">
+          <button id="spinBtn" class="btn btn--spin" type="button">
+            <span class="btn--spin__icon" aria-hidden="true">🎲</span>
+            Spin to pick a spot
+          </button>
+          <label class="pool-select">
+            From
+            <select id="poolSelect" aria-label="Which spots to pick from">
+              <option value="all">all spots</option>
+              <option value="filtered">filtered spots</option>
+              <option value="top">top rated (4★+)</option>
+            </select>
+          </label>
+          <label class="pool-select">
+            Odds
+            <select id="weightSelect" aria-label="How to weight the random pick by visits">
+              <option value="equal">equal for all</option>
+              <option value="less">favour less-visited</option>
+              <option value="more">favour more-visited</option>
+            </select>
+          </label>
+        </div>
+        <p class="weight-hint" id="weightHint"></p>
+      </div>
+      <div class="hero__stats" id="statsBar" aria-live="polite"></div>
+    </section>
+
+    <!-- Add spot -->
+    <section class="panel add-panel">
+      <button class="add-panel__toggle" id="addToggle" type="button" aria-expanded="false" aria-controls="addForm">
+        <span class="add-panel__toggle-icon" aria-hidden="true">+</span>
+        Add a lunch spot
+      </button>
+      <form id="addForm" class="add-form" hidden>
+        <div class="field field--wide">
+          <label for="f-name">Name <span class="req">*</span></label>
+          <input id="f-name" name="name" type="text" required maxlength="60" placeholder="e.g. Bram Ladage" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="f-cuisine">Cuisine</label>
+          <input id="f-cuisine" name="cuisine" type="text" list="cuisineList" maxlength="30" placeholder="e.g. Dutch, Italian…" autocomplete="off" />
+          <datalist id="cuisineList"></datalist>
+        </div>
+        <div class="field">
+          <label for="f-price">Price</label>
+          <select id="f-price" name="price">
+            <option value="1">€ — cheap eats</option>
+            <option value="2" selected>€€ — mid range</option>
+            <option value="3">€€€ — treat yourself</option>
+          </select>
+        </div>
+        <div class="field field--wide">
+          <label for="f-address">Address / area <span class="muted">(optional)</span></label>
+          <input id="f-address" name="address" type="text" maxlength="80" placeholder="e.g. Markthal, Centrum" autocomplete="off" />
+        </div>
+        <div class="field field--wide">
+          <label for="f-notes">Notes <span class="muted">(optional)</span></label>
+          <input id="f-notes" name="notes" type="text" maxlength="120" placeholder="e.g. Best kapsalon in town, great for big groups" autocomplete="off" />
+        </div>
+        <div class="add-form__actions">
+          <button type="button" class="btn btn--ghost" id="addCancel">Cancel</button>
+          <button type="submit" class="btn btn--primary">Add spot</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Controls -->
+    <section class="controls" id="controls">
+      <div class="search">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="searchInput" type="search" placeholder="Search spots, cuisine, notes…" aria-label="Search spots" />
+      </div>
+      <label class="sort">
+        Sort by
+        <select id="sortSelect" aria-label="Sort spots">
+          <option value="rating">Top rated</option>
+          <option value="votes">Most voted</option>
+          <option value="newest">Newest</option>
+          <option value="name">Name (A–Z)</option>
+          <option value="price">Price (low–high)</option>
+        </select>
+      </label>
+    </section>
+
+    <div class="chips" id="cuisineChips" role="group" aria-label="Filter by cuisine"></div>
+
+    <!-- Spots list -->
+    <section id="spotList" class="spot-grid" aria-live="polite"></section>
+    <div id="emptyState" class="empty-state" hidden></div>
+  </main>
+
+  <footer class="site-footer">
+    <p>Made for hungry teams in Rotterdam · Data is saved in your browser. Use Export to share with colleagues.</p>
+  </footer>
+
+  <!-- Name / identity modal -->
+  <div id="nameModal" class="modal" hidden>
+    <div class="modal__backdrop" data-close-name></div>
+    <div class="modal__dialog modal__dialog--sm" role="dialog" aria-modal="true" aria-labelledby="nameTitle">
+      <button class="modal__close" data-close-name type="button" aria-label="Close">&times;</button>
+      <h3 id="nameTitle" class="name-modal__title">Who's rating? 👋</h3>
+      <p class="name-help">Add your name so the team can see who rated each spot. It's saved on this device — switch names anytime to let a colleague add their opinion.</p>
+      <form id="nameForm" class="name-form">
+        <input id="nameInput" class="name-input" type="text" maxlength="24" placeholder="Your name, e.g. Ilia" autocomplete="off" />
+        <button class="btn btn--primary" type="submit">Save</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Randomiser modal -->
+  <div id="rouletteModal" class="modal" hidden>
+    <div class="modal__backdrop" data-close></div>
+    <div class="modal__dialog" role="dialog" aria-modal="true" aria-labelledby="rouletteTitle">
+      <button class="modal__close" data-close type="button" aria-label="Close">&times;</button>
+      <h3 id="rouletteTitle" class="modal__title">Spinning the wheel…</h3>
+      <div class="roulette">
+        <div class="roulette__pointer" aria-hidden="true">▼</div>
+        <div class="roulette__display" id="rouletteDisplay">—</div>
+        <div class="roulette__meta" id="rouletteMeta"></div>
+      </div>
+      <div class="roulette__actions" id="rouletteActions" hidden>
+        <button class="btn btn--ghost" id="spinAgain" type="button">🎲 Spin again</button>
+        <button class="btn btn--primary" id="acceptPick" type="button">Let's eat here! 🎉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <!-- Confetti canvas -->
+  <canvas id="confetti" class="confetti" aria-hidden="true"></canvas>
+
+  <script src="app.js"></script>
+</body>
+</html>
