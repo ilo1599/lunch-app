@@ -152,6 +152,7 @@
 
   var store = null;         // active data backend (local or firebase)
   var pendingRating = null; // a rating to apply right after the user sets their name
+  var namePrompted = false; // whether we've auto-shown the name prompt this page load
 
   function loadSpots() {
     try {
@@ -693,6 +694,16 @@
   function openNameModal() {
     var input = $("#nameInput");
     input.value = state.me.name || "";
+    var title = $("#nameTitle");
+    var help = $(".name-help");
+    if (!state.me.name && !pendingRating) {
+      // First-time / page-open greeting
+      if (title) title.textContent = "Welcome! \uD83D\uDC4B";
+      if (help) help.textContent = "Enter your name to join your team's lunch board \u2014 everyone will see who rated each spot. No password needed, and you'll be remembered on this device next time.";
+    } else {
+      if (title) title.textContent = "Who's rating? \uD83D\uDC4B";
+      if (help) help.textContent = "Enter your full name so the team can see who rated each spot. No password needed \u2014 you'll be remembered on this device next time.";
+    }
     $("#nameModal").hidden = false;
     setTimeout(function () { input.focus(); input.select(); }, 0);
   }
@@ -855,6 +866,12 @@
     state.me = (data && data.me) || { id: "", name: "" };
     renderUser();
     render();
+    // On first load, prompt newcomers for their name. Logged-in users (remembered
+    // name) are skipped, and we only ever auto-open once per page load.
+    if (!namePrompted) {
+      namePrompted = true;
+      if (!state.me.name) openNameModal();
+    }
   }
 
   function setFooter(shared) {
