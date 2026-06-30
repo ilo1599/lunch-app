@@ -74,8 +74,19 @@
               <option value="more">favour more-visited</option>
             </select>
           </label>
+          <label class="pool-select">
+            Distance
+            <select id="distanceSelect" aria-label="Limit the randomiser by distance from the office">
+              <option value="inf">any distance</option>
+              <option value="500">≤ 500 m</option>
+              <option value="1000">≤ 1 km</option>
+              <option value="2000">≤ 2 km</option>
+              <option value="5000">≤ 5 km</option>
+            </select>
+          </label>
         </div>
         <p class="weight-hint" id="weightHint"></p>
+        <p class="weight-hint" id="distanceHint"></p>
       </div>
       <div class="hero__stats" id="statsBar" aria-live="polite"></div>
     </section>
@@ -105,8 +116,8 @@
           </select>
         </div>
         <div class="field field--wide">
-          <label for="f-address">Address / area <span class="muted">(optional)</span></label>
-          <input id="f-address" name="address" type="text" maxlength="80" placeholder="e.g. Markthal, Centrum" autocomplete="off" />
+          <label for="f-address">Address <span class="muted">(optional — shows distance from the office)</span></label>
+          <input id="f-address" name="address" type="text" maxlength="80" placeholder="e.g. Witte de Withstraat 16, Rotterdam" autocomplete="off" />
         </div>
         <div class="field field--wide">
           <label for="f-notes">Notes <span class="muted">(optional)</span></label>
@@ -133,6 +144,7 @@
           <option value="newest">Newest</option>
           <option value="name">Name (A–Z)</option>
           <option value="price">Price (low–high)</option>
+          <option value="distance">Nearest first</option>
         </select>
       </label>
     </section>

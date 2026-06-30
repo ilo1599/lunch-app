@@ -11,6 +11,7 @@
   var ME_KEY = "rotterdam_lunch_me";
   var USER_KEY = "rotterdam_lunch_user"; // legacy (name only) — read once for migration
   var WEIGHT_KEY = "rotterdam_lunch_weight";
+  var DISTANCE_KEY = "rotterdam_lunch_distance";
 
   // Names used to label legacy/anonymous numeric ratings when upgrading old data.
   var LEGACY_NAMES = ["Sanne", "Tom", "Lotte", "Daan", "Emma", "Noor", "Bram", "Eva"];
@@ -42,6 +43,44 @@
   function priceLabel(n) {
     n = Math.max(1, Math.min(3, n | 0));
     return "€€€".slice(0, n);
+  }
+
+  function numOrNull(v) {
+    if (v === null || v === undefined || v === "") return null;
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  /* ---------- Distance from the office ----------
+     The office is Weena 664, Rotterdam. Spots with an address get geocoded once
+     (see the geocoding section) and we show the straight-line distance from here. */
+  var OFFICE = { lat: 51.9229320, lng: 4.4720772, label: "Weena 664" };
+
+  function toRad(d) { return d * Math.PI / 180; }
+  // Great-circle distance in km between two lat/lng points.
+  function haversineKm(aLat, aLng, bLat, bLng) {
+    var R = 6371;
+    var dLat = toRad(bLat - aLat), dLng = toRad(bLng - aLng);
+    var s = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos(toRad(aLat)) * Math.cos(toRad(bLat)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+  }
+  function hasGeo(s) { return !!s && typeof s.lat === "number" && typeof s.lng === "number" && isFinite(s.lat) && isFinite(s.lng); }
+  // Distance from the office in km, or null if the spot has no coordinates yet.
+  function officeDistanceKm(s) { return hasGeo(s) ? haversineKm(OFFICE.lat, OFFICE.lng, s.lat, s.lng) : null; }
+  function formatDistance(km) {
+    if (km == null) return "";
+    if (km < 1) return Math.round(km * 1000) + " m";
+    var s = (km < 10) ? km.toFixed(1) : String(Math.round(km));
+    return s.replace(/\.0$/, "") + " km";
+  }
+  // Rough walking time (~4.8 km/h) for a friendly estimate on the card.
+  function walkMinutes(km) { return Math.max(1, Math.round(km / 4.8 * 60)); }
+  function proximityClass(km) {
+    if (km == null) return "";
+    if (km <= 1) return "near";
+    if (km <= 3) return "mid";
+    return "far";
   }
 
   // Normalised key used to detect duplicate spots (case-insensitive, trimmed).
@@ -147,7 +186,8 @@
     sort: "rating",
     cuisine: null,            // null = all
     me: { id: "", name: "" }, // current member (lightweight account)
-    weightMode: "equal"       // equal | less | more  (randomiser weighting by visits)
+    weightMode: "equal",      // equal | less | more  (randomiser weighting by visits)
+    distanceMax: Infinity     // randomiser distance cap in metres (Infinity = any)
   };
 
   var store = null;         // active data backend (local or firebase)
@@ -197,6 +237,9 @@
       notes: String(o.notes == null ? "" : o.notes).trim().slice(0, 120),
       ratings: ratings,
       visits: Math.max(0, parseInt(o.visits, 10) || 0),
+      lat: numOrNull(o.lat),
+      lng: numOrNull(o.lng),
+      geoAddr: String(o.geoAddr == null ? "" : o.geoAddr).trim().slice(0, 80),
       createdAt: Number(o.createdAt) || Date.now()
     };
   }
@@ -231,7 +274,14 @@
       votes: function (a, b) { return voteCount(b) - voteCount(a); },
       newest: function (a, b) { return b.createdAt - a.createdAt; },
       name: function (a, b) { return a.name.localeCompare(b.name); },
-      price: function (a, b) { return a.price - b.price; }
+      price: function (a, b) { return a.price - b.price; },
+      distance: function (a, b) {
+        var da = officeDistanceKm(a), db = officeDistanceKm(b);
+        if (da == null && db == null) return 0;
+        if (da == null) return 1;   // spots without a known distance sort last
+        if (db == null) return -1;
+        return da - db;
+      }
     };
     return list.sort(sorters[state.sort] || sorters.rating);
   }
@@ -241,6 +291,7 @@
   var NOTE_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
   var TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
   var REPEAT_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>';
+  var NAV_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>';
 
   function render() {
     renderStats();
@@ -341,6 +392,18 @@
       ? '<button class="rating-clear" data-action="clear" data-id="' + esc(s.id) + '" type="button" title="Remove my vote">Clear my vote</button>'
       : "";
 
+    // Distance-from-office badge (only once the address has been geocoded).
+    var distKm = officeDistanceKm(s);
+    var distPill = "";
+    if (distKm != null) {
+      distPill = '<span class="badge badge--dist badge--' + proximityClass(distKm) + '" title="' +
+        esc(formatDistance(distKm) + " from " + OFFICE.label + " \u00b7 ~" + walkMinutes(distKm) + " min walk") + '">' +
+        NAV_SVG + esc(formatDistance(distKm)) + "</span>";
+    }
+    var badges = (s.cuisine || distPill)
+      ? '<div class="card__badges">' + (s.cuisine ? '<span class="badge">' + esc(s.cuisine) + "</span>" : "") + distPill + "</div>"
+      : "";
+
     return (
       '<article class="card ' + (isTop ? "card--rank-1" : "") + '" data-id="' + esc(s.id) + '">' +
         (isTop ? '<span class="card__medal">🏆 Top rated</span>' : "") +
@@ -351,7 +414,7 @@
           '<h3 class="card__name">' + esc(s.name) + "</h3>" +
           '<span class="card__price" title="Price">' + priceLabel(s.price) + "</span>" +
         "</div>" +
-        (s.cuisine ? '<div class="card__badges"><span class="badge">' + esc(s.cuisine) + "</span></div>" : "") +
+        badges +
         (meta ? '<div class="card__meta">' + meta + "</div>" : "") +
         '<div class="card__rating">' +
           '<div class="rating-row">' +
@@ -427,6 +490,54 @@
     }, 2400);
   }
 
+  /* ---------- Geocoding (address -> coordinates -> distance) ----------
+     Uses OpenStreetMap Nominatim (free, no API key). Each spot is geocoded once
+     per address; the coordinates are saved back to the store so the whole team
+     makes at most one lookup per address. Lookups are serialised and spaced out
+     to respect Nominatim's usage policy (<= 1 request/second). */
+  var geoInFlight = {}; // spot id -> true while its lookup is running
+  var geoBusy = false;  // only one lookup at a time
+
+  function needsGeo(s) {
+    return !!(s && s.address && s.geoAddr !== s.address && !geoInFlight[s.id]);
+  }
+  function geocodeAddress(address) {
+    var q = address;
+    if (!/rotterdam/i.test(q)) q += ", Rotterdam";
+    if (!/netherlands|nederland/i.test(q)) q += ", Netherlands";
+    var url = "https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=nl&q=" + encodeURIComponent(q);
+    return fetch(url, { headers: { "Accept": "application/json" } })
+      .then(function (r) { return r.ok ? r.json() : []; })
+      .then(function (list) {
+        if (list && list.length) {
+          var lat = parseFloat(list[0].lat), lng = parseFloat(list[0].lon);
+          if (isFinite(lat) && isFinite(lng)) return { lat: lat, lng: lng };
+        }
+        return null;
+      })
+      .catch(function () { return null; });
+  }
+  function processGeoQueue() {
+    if (geoBusy || !store || !store.setGeo) return;
+    var next = null;
+    for (var i = 0; i < state.spots.length; i++) { if (needsGeo(state.spots[i])) { next = state.spots[i]; break; } }
+    if (!next) return;
+    geoBusy = true;
+    geoInFlight[next.id] = true;
+    var id = next.id, addr = next.address;
+    geocodeAddress(addr).then(function (coords) {
+      // Save coords (or null when not found) plus the address we resolved, so we
+      // never look the same address up twice.
+      return store.setGeo(id, { lat: coords ? coords.lat : null, lng: coords ? coords.lng : null, geoAddr: addr });
+    }).then(function () {
+      delete geoInFlight[id]; geoBusy = false;
+      setTimeout(processGeoQueue, 1200); // be polite to Nominatim
+    }, function () {
+      delete geoInFlight[id]; geoBusy = false;
+      setTimeout(processGeoQueue, 1500);
+    });
+  }
+
   /* ---------- Randomiser (roulette) ---------- */
   var roulette = {
     pool: [],
@@ -482,13 +593,45 @@
     el.textContent = msgs[state.weightMode] || msgs.equal;
   }
 
+  function loadDistanceMax() {
+    try {
+      var v = localStorage.getItem(DISTANCE_KEY);
+      if (v == null || v === "inf") return Infinity;
+      var n = parseInt(v, 10);
+      return n > 0 ? n : Infinity;
+    } catch (e) { return Infinity; }
+  }
+  function setDistanceMax(v) {
+    var meters = (v === "inf" || v === Infinity) ? Infinity : (parseInt(v, 10) || Infinity);
+    state.distanceMax = meters;
+    try { localStorage.setItem(DISTANCE_KEY, isFinite(meters) ? String(meters) : "inf"); } catch (e) {}
+    var sel = $("#distanceSelect");
+    var want = isFinite(meters) ? String(meters) : "inf";
+    if (sel && sel.value !== want) sel.value = want;
+    updateDistanceHint();
+  }
+  function updateDistanceHint() {
+    var el = $("#distanceHint");
+    if (!el) return;
+    el.textContent = isFinite(state.distanceMax)
+      ? "Randomiser limited to spots within " + formatDistance(state.distanceMax / 1000) + " of " + OFFICE.label + " (needs an address)."
+      : "";
+  }
+
   function getPool() {
     var mode = $("#poolSelect").value;
-    if (mode === "filtered") return getFiltered();
-    if (mode === "top") {
-      return state.spots.filter(function (s) { return voteCount(s) && spotAvg(s) >= 4; });
+    var pool;
+    if (mode === "filtered") pool = getFiltered();
+    else if (mode === "top") pool = state.spots.filter(function (s) { return voteCount(s) && spotAvg(s) >= 4; });
+    else pool = state.spots.slice();
+    if (isFinite(state.distanceMax)) {
+      var capKm = state.distanceMax / 1000;
+      pool = pool.filter(function (s) {
+        var d = officeDistanceKm(s);
+        return d != null && d <= capKm;
+      });
     }
-    return state.spots.slice();
+    return pool;
   }
 
   function openRoulette() {
@@ -815,6 +958,8 @@
     $("#weightSelect").addEventListener("change", function (e) {
       setWeightMode(e.target.value);
     });
+    var distSel = $("#distanceSelect");
+    if (distSel) distSel.addEventListener("change", function (e) { setDistanceMax(e.target.value); });
     $("#acceptPick").addEventListener("click", function () {
       var w = roulette.winner;
       if (w) store.incrementVisit(w.id);
@@ -872,6 +1017,7 @@
       namePrompted = true;
       if (!state.me.name) openNameModal();
     }
+    processGeoQueue();
   }
 
   function setFooter(shared) {
@@ -924,6 +1070,15 @@
       setRating: function (id, value) { var s = find(id); if (!s) return; s.ratings[me.id] = { n: me.name, v: value }; persist(); emit(); },
       clearRating: function (id) { var s = find(id); if (s && s.ratings[me.id]) { delete s.ratings[me.id]; persist(); emit(); } },
       incrementVisit: function (id) { var s = find(id); if (s) { s.visits = Math.max(0, s.visits || 0) + 1; persist(); emit(); } },
+      setGeo: function (id, geo) {
+        var s = find(id);
+        if (!s) return Promise.resolve();
+        s.lat = (typeof geo.lat === "number" && isFinite(geo.lat)) ? geo.lat : null;
+        s.lng = (typeof geo.lng === "number" && isFinite(geo.lng)) ? geo.lng : null;
+        s.geoAddr = String(geo.geoAddr || "");
+        persist(); emit();
+        return Promise.resolve();
+      },
       importSpots: function (list) {
         var added = 0, merged = 0;
         list.forEach(function (s) {
@@ -984,7 +1139,8 @@
               return normalizeSpot({
                 id: d.id, name: data.name, cuisine: data.cuisine, price: data.price,
                 address: data.address, notes: data.notes, ratings: data.ratings || {},
-                visits: data.visits, createdAt: data.createdAt
+                visits: data.visits, lat: data.lat, lng: data.lng, geoAddr: data.geoAddr,
+                createdAt: data.createdAt
               });
             }).filter(Boolean);
             emit();
@@ -1017,6 +1173,14 @@
       incrementVisit: function (id) {
         return fs.updateDoc(spotRef(id), { visits: fs.increment(1) }).catch(function (e) { console.error(e); });
       },
+      setGeo: function (id, geo) {
+        var u = {
+          lat: (typeof geo.lat === "number" && isFinite(geo.lat)) ? geo.lat : null,
+          lng: (typeof geo.lng === "number" && isFinite(geo.lng)) ? geo.lng : null,
+          geoAddr: String(geo.geoAddr || "")
+        };
+        return fs.updateDoc(spotRef(id), u).catch(function (e) { console.error(e); });
+      },
       importSpots: function (list) {
         var added = 0, merged = 0, ops = [];
         list.forEach(function (s) {
@@ -1046,6 +1210,7 @@
     initTheme();
     bindEvents();
     setWeightMode(loadWeight());
+    setDistanceMax(loadDistanceMax());
     var cfg = firebaseConfig();
     store = cfg ? createFirebaseStore(cfg) : createLocalStore();
     setFooter(!!cfg);
