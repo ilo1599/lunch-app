@@ -8,7 +8,8 @@
 
   var STORAGE_KEY = "rotterdam_lunch_spots_v1";
   var THEME_KEY = "rotterdam_lunch_theme";
-  var USER_KEY = "rotterdam_lunch_user";
+  var ME_KEY = "rotterdam_lunch_me";
+  var USER_KEY = "rotterdam_lunch_user"; // legacy (name only) — read once for migration
   var WEIGHT_KEY = "rotterdam_lunch_weight";
 
   // Names used to label legacy/anonymous numeric ratings when upgrading old data.
@@ -20,6 +21,9 @@
 
   function uid() {
     return "s_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+  }
+  function memberId() {
+    return "m_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
   }
 
   function esc(value) {
@@ -40,20 +44,17 @@
     return "€€€".slice(0, n);
   }
 
-  /* ---------- Rating helpers ----------
-     Ratings are stored as [{ by: <name>, value: 1..5 }] — one entry per person. */
-  function ratingValues(ratings) {
-    return (ratings || []).map(function (r) { return r.value; });
+  // Normalised key used to detect duplicate spots (case-insensitive, trimmed).
+  function spotKey(name) {
+    return String(name == null ? "" : name).trim().toLowerCase().replace(/\s+/g, " ");
   }
-  function spotAvg(s) { return average(ratingValues(s.ratings)); }
-  function voteCount(s) { return s.ratings ? s.ratings.length : 0; }
-  function myRating(s) {
-    if (!state.user) return 0;
-    for (var i = 0; i < s.ratings.length; i++) {
-      if (s.ratings[i].by.toLowerCase() === state.user.toLowerCase()) return s.ratings[i].value;
-    }
-    return 0;
+  // Deterministic Firestore doc id from the name, so the same spot can't exist twice.
+  function spotDocId(name) {
+    var id = spotKey(name).replace(/\//g, "-");
+    if (id === "" || id === "." || id === "..") id = "spot";
+    return id.slice(0, 400);
   }
+
   function initials(name) {
     var parts = String(name || "").trim().split(/\s+/).filter(Boolean);
     if (!parts.length) return "?";
@@ -67,28 +68,48 @@
   }
   function personColor(name) { return "hsl(" + personHue(name) + ", 65%, 55%)"; }
 
-  // Accepts legacy number[] or new [{by,value}] and returns clean [{by,value}] (one per person).
+  /* ---------- Rating helpers ----------
+     Ratings are a map keyed by member id: { <memberId>: { n: <name>, v: 1..5 } }.
+     One editable vote per member; the display name is denormalised into each vote. */
+  function ratingList(s) {
+    var r = s.ratings || {};
+    return Object.keys(r).map(function (k) { return r[k]; });
+  }
+  function spotAvg(s) { return average(ratingList(s).map(function (r) { return r.v; })); }
+  function voteCount(s) { return s.ratings ? Object.keys(s.ratings).length : 0; }
+  function myRating(s) {
+    var r = (state.me.id && s.ratings) ? s.ratings[state.me.id] : null;
+    return r ? r.v : 0;
+  }
+
+  // Accepts legacy number[] / [{by,value}] / new map {id:{n,v}} and returns a clean map {id:{n,v}}.
   function normalizeRatings(raw) {
-    if (!Array.isArray(raw)) return [];
-    var out = [], indexByPerson = {};
-    raw.forEach(function (item, i) {
-      var by, value;
-      if (typeof item === "number") {
-        by = LEGACY_NAMES[i % LEGACY_NAMES.length];
-        value = item;
-      } else if (item && typeof item === "object") {
-        by = String(item.by == null ? "" : item.by).trim() || LEGACY_NAMES[i % LEGACY_NAMES.length];
-        value = Number(item.value);
-      } else {
-        return;
-      }
-      value = Math.max(1, Math.min(5, Math.round(value || 0)));
-      if (!(value >= 1 && value <= 5)) return;
-      by = by.slice(0, 24);
-      var key = by.toLowerCase();
-      if (indexByPerson[key] != null) { out[indexByPerson[key]].value = value; }
-      else { indexByPerson[key] = out.length; out.push({ by: by, value: value }); }
-    });
+    var out = {};
+    function put(id, n, v) {
+      v = Math.max(1, Math.min(5, Math.round(Number(v) || 0)));
+      if (!(v >= 1 && v <= 5)) return;
+      n = String(n == null ? "" : n).trim().slice(0, 40) || "Someone";
+      id = String(id || "").slice(0, 128) || ("seed:" + n.toLowerCase());
+      out[id] = { n: n, v: v };
+    }
+    if (Array.isArray(raw)) {
+      raw.forEach(function (item, i) {
+        if (typeof item === "number") {
+          var nm = LEGACY_NAMES[i % LEGACY_NAMES.length];
+          put("seed:" + nm.toLowerCase(), nm, item);
+        } else if (item && typeof item === "object") {
+          var name = item.n != null ? item.n : item.by;
+          var val = item.v != null ? item.v : item.value;
+          put(item.id || ("seed:" + String(name || "").toLowerCase()), name, val);
+        }
+      });
+    } else if (raw && typeof raw === "object") {
+      Object.keys(raw).forEach(function (id) {
+        var r = raw[id];
+        if (typeof r === "number") put(id, id, r);
+        else if (r && typeof r === "object") put(id, r.n != null ? r.n : r.by, r.v != null ? r.v : r.value);
+      });
+    }
     return out;
   }
 
@@ -124,14 +145,15 @@
     spots: [],
     search: "",
     sort: "rating",
-    cuisine: null,      // null = all
-    user: "",           // current rater's name
-    weightMode: "equal" // equal | less | more  (randomiser weighting by visits)
+    cuisine: null,            // null = all
+    me: { id: "", name: "" }, // current member (lightweight account)
+    weightMode: "equal"       // equal | less | more  (randomiser weighting by visits)
   };
 
+  var store = null;         // active data backend (local or firebase)
   var pendingRating = null; // a rating to apply right after the user sets their name
 
-  function load() {
+  function loadSpots() {
     try {
       var raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return null;
@@ -142,13 +164,21 @@
       return null;
     }
   }
-
-  function save() {
+  function persistSpots(spots) {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(spots)); }
+    catch (e) { toast("Couldn't save — storage may be full or blocked"); }
+  }
+  function loadMe() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.spots));
-    } catch (e) {
-      toast("Couldn't save — storage may be full or blocked");
-    }
+      var raw = localStorage.getItem(ME_KEY);
+      if (raw) { var m = JSON.parse(raw); if (m && typeof m === "object") return { id: String(m.id || ""), name: String(m.name || "") }; }
+      var legacy = localStorage.getItem(USER_KEY); // migrate old name-only identity
+      if (legacy) return { id: memberId(), name: String(legacy) };
+    } catch (e) {}
+    return { id: "", name: "" };
+  }
+  function persistMe(me) {
+    try { localStorage.setItem(ME_KEY, JSON.stringify(me)); } catch (e) {}
   }
 
   // Validate + coerce an unknown object into a clean spot (guards imports too).
@@ -174,7 +204,7 @@
   function topRatedId() {
     var best = null, bestAvg = -1;
     state.spots.forEach(function (s) {
-      if (!s.ratings.length) return;
+      if (!voteCount(s)) return;
       var a = spotAvg(s);
       if (a > bestAvg) { bestAvg = a; best = s.id; }
     });
@@ -196,8 +226,8 @@
     });
 
     var sorters = {
-      rating: function (a, b) { return spotAvg(b) - spotAvg(a) || b.ratings.length - a.ratings.length; },
-      votes: function (a, b) { return b.ratings.length - a.ratings.length; },
+      rating: function (a, b) { return spotAvg(b) - spotAvg(a) || voteCount(b) - voteCount(a); },
+      votes: function (a, b) { return voteCount(b) - voteCount(a); },
       newest: function (a, b) { return b.createdAt - a.createdAt; },
       name: function (a, b) { return a.name.localeCompare(b.name); },
       price: function (a, b) { return a.price - b.price; }
@@ -220,8 +250,8 @@
   function renderStats() {
     var bar = $("#statsBar");
     var total = state.spots.length;
-    var votes = state.spots.reduce(function (n, s) { return n + s.ratings.length; }, 0);
-    var rated = state.spots.filter(function (s) { return s.ratings.length; });
+    var votes = state.spots.reduce(function (n, s) { return n + voteCount(s); }, 0);
+    var rated = state.spots.filter(function (s) { return voteCount(s); });
     var avg = rated.length
       ? (rated.reduce(function (n, s) { return n + spotAvg(s); }, 0) / rated.length)
       : 0;
@@ -293,13 +323,16 @@
     var visits = Math.max(0, s.visits || 0);
     meta += '<div class="card__visits">' + REPEAT_SVG + "<span>" + (visits ? "Visited " + visits + "\u00d7" : "Not visited yet") + "</span></div>";
 
-    // "Who rated" chips, highest score first, current user highlighted.
-    var raters = s.ratings.slice().sort(function (a, b) { return b.value - a.value; }).map(function (r) {
-      var me = state.user && r.by.toLowerCase() === state.user.toLowerCase();
-      return '<span class="rater' + (me ? " rater--me" : "") + '" title="' + esc(r.by) + ' rated ' + r.value + ' out of 5">' +
-        '<span class="rater__dot" style="background:' + personColor(r.by) + '"></span>' +
-        '<span class="rater__name">' + esc(r.by) + (me ? " (you)" : "") + '</span>' +
-        '<span class="rater__score">' + r.value + '★</span>' +
+    // "Who rated" chips, highest score first, current member highlighted.
+    var raterIds = Object.keys(s.ratings || {}).sort(function (a, b) { return s.ratings[b].v - s.ratings[a].v; });
+    var raters = raterIds.map(function (id) {
+      var r = s.ratings[id];
+      var nm = r.n || "Someone";
+      var isMe = state.me.id && id === state.me.id;
+      return '<span class="rater' + (isMe ? " rater--me" : "") + '" title="' + esc(nm) + ' rated ' + r.v + ' out of 5">' +
+        '<span class="rater__dot" style="background:' + personColor(nm) + '"></span>' +
+        '<span class="rater__name">' + esc(nm) + (isMe ? " (you)" : "") + '</span>' +
+        '<span class="rater__score">' + r.v + '★</span>' +
       '</span>';
     }).join("");
 
@@ -337,50 +370,38 @@
     );
   }
 
-  /* ---------- Mutations ---------- */
+  /* ---------- Mutations (all go through the active store) ---------- */
   function addSpot(data) {
     var spot = normalizeSpot(data);
-    if (!spot) return false;
-    spot.id = uid();
-    spot.createdAt = Date.now();
-    state.spots.push(spot);
-    save();
-    render();
-    return true;
+    if (!spot) return "empty";
+    var key = spotKey(spot.name);
+    for (var i = 0; i < state.spots.length; i++) {
+      if (spotKey(state.spots[i].name) === key) return "duplicate";
+    }
+    store.addSpot(spot);
+    return "ok";
   }
 
   function rateSpot(id, value) {
-    var s = findSpot(id);
-    if (!s) return;
     value = Math.max(1, Math.min(5, value | 0));
-    if (!state.user) { pendingRating = { id: id, value: value }; openNameModal(); return; }
-    var existing = null;
-    for (var i = 0; i < s.ratings.length; i++) {
-      if (s.ratings[i].by.toLowerCase() === state.user.toLowerCase()) { existing = s.ratings[i]; break; }
-    }
-    if (existing) existing.value = value;
-    else s.ratings.push({ by: state.user, value: value });
-    save();
-    render();
-    toast("You rated " + s.name + " " + value + "★");
+    if (!state.me.name) { pendingRating = { id: id, value: value }; openNameModal(); return; }
+    var s = findSpot(id);
+    store.setRating(id, value);
+    toast("You rated " + (s ? s.name : "this spot") + " " + value + "★");
   }
 
   function clearMyVote(id) {
+    if (!state.me.id) return;
     var s = findSpot(id);
-    if (!s || !state.user) return;
-    s.ratings = s.ratings.filter(function (r) { return r.by.toLowerCase() !== state.user.toLowerCase(); });
-    save();
-    render();
-    toast("Removed your vote for " + s.name);
+    store.clearRating(id);
+    toast("Removed your vote" + (s ? " for " + s.name : ""));
   }
 
   function deleteSpot(id) {
     var s = findSpot(id);
     if (!s) return;
     if (!window.confirm("Remove “" + s.name + "” from the list?")) return;
-    state.spots = state.spots.filter(function (x) { return x.id !== id; });
-    save();
-    render();
+    store.deleteSpot(id);
     toast("Removed " + s.name);
   }
 
@@ -464,7 +485,7 @@
     var mode = $("#poolSelect").value;
     if (mode === "filtered") return getFiltered();
     if (mode === "top") {
-      return state.spots.filter(function (s) { return s.ratings.length && spotAvg(s) >= 4; });
+      return state.spots.filter(function (s) { return voteCount(s) && spotAvg(s) >= 4; });
     }
     return state.spots.slice();
   }
@@ -537,7 +558,7 @@
     var bits = [];
     if (winner.cuisine) bits.push(winner.cuisine);
     bits.push(priceLabel(winner.price));
-    if (winner.ratings.length) bits.push(spotAvg(winner).toFixed(1) + "★ (" + winner.ratings.length + ")");
+    if (voteCount(winner)) bits.push(spotAvg(winner).toFixed(1) + "★ (" + voteCount(winner) + ")");
     if (winner.visits) bits.push("🍴 visited " + winner.visits + "×");
     if (winner.address) bits.push("📍 " + winner.address);
     metaEl.textContent = bits.join("  ·  ");
@@ -623,37 +644,12 @@
         return;
       }
       if (!Array.isArray(imported)) { toast("Unexpected file format"); return; }
-
-      var added = 0, merged = 0;
-      imported.forEach(function (raw) {
-        var s = normalizeSpot(raw);
-        if (!s) return;
-        var existing = null;
-        for (var i = 0; i < state.spots.length; i++) {
-          if (state.spots[i].name.toLowerCase() === s.name.toLowerCase()) { existing = state.spots[i]; break; }
-        }
-        if (existing) {
-          s.ratings.forEach(function (r) {
-            var found = null;
-            for (var j = 0; j < existing.ratings.length; j++) {
-              if (existing.ratings[j].by.toLowerCase() === r.by.toLowerCase()) { found = existing.ratings[j]; break; }
-            }
-            if (found) found.value = r.value;
-            else existing.ratings.push(r);
-          });
-          if (!existing.cuisine && s.cuisine) existing.cuisine = s.cuisine;
-          if (!existing.address && s.address) existing.address = s.address;
-          if (!existing.notes && s.notes) existing.notes = s.notes;
-          merged++;
-        } else {
-          s.id = uid();
-          state.spots.push(s);
-          added++;
-        }
+      var list = imported.map(normalizeSpot).filter(Boolean);
+      if (!list.length) { toast("No spots found in that file"); return; }
+      Promise.resolve(store.importSpots(list)).then(function (res) {
+        res = res || {};
+        toast("Imported: " + (res.added || 0) + " new, " + (res.merged || 0) + " merged");
       });
-      save();
-      render();
-      toast("Imported: " + added + " new, " + merged + " merged");
     };
     reader.onerror = function () { toast("Couldn't read that file"); };
     reader.readAsText(file);
@@ -676,21 +672,15 @@
     try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
   }
 
-  /* ---------- Identity ---------- */
-  function loadUser() {
-    try { return localStorage.getItem(USER_KEY) || ""; } catch (e) { return ""; }
-  }
-  function saveUser() {
-    try { localStorage.setItem(USER_KEY, state.user); } catch (e) {}
-  }
+  /* ---------- Identity (lightweight account) ---------- */
   function renderUser() {
     var avatar = $("#userAvatar");
     var nameEl = $("#userName");
-    if (state.user) {
-      avatar.textContent = initials(state.user);
-      avatar.style.background = personColor(state.user);
+    if (state.me.name) {
+      avatar.textContent = initials(state.me.name);
+      avatar.style.background = personColor(state.me.name);
       avatar.style.color = "#fff";
-      nameEl.textContent = state.user;
+      nameEl.textContent = state.me.name;
       $("#userPill").classList.add("user-pill--set");
     } else {
       avatar.textContent = "?";
@@ -702,7 +692,7 @@
   }
   function openNameModal() {
     var input = $("#nameInput");
-    input.value = state.user || "";
+    input.value = state.me.name || "";
     $("#nameModal").hidden = false;
     setTimeout(function () { input.focus(); input.select(); }, 0);
   }
@@ -710,18 +700,16 @@
     $("#nameModal").hidden = true;
     pendingRating = null;
   }
-  function setUser(name) {
-    name = String(name || "").trim().slice(0, 24);
-    if (!name) { toast("Please enter a name"); return; }
-    state.user = name;
-    saveUser();
+  function setMyName(name) {
+    name = String(name || "").trim().slice(0, 40);
+    if (!name) { toast("Please enter your name"); return; }
     $("#nameModal").hidden = true;
-    renderUser();
-    render();
-    var pr = pendingRating;
-    pendingRating = null;
-    if (pr) { rateSpot(pr.id, pr.value); }
-    else { toast("Hi " + name + "! Click a spot's stars to rate it."); }
+    Promise.resolve(store.setMyName(name)).then(function () {
+      var pr = pendingRating;
+      pendingRating = null;
+      if (pr) { rateSpot(pr.id, pr.value); }
+      else { toast("Hi " + name.split(/\s+/)[0] + "! Tap a spot's stars to rate it."); }
+    });
   }
 
   /* ---------- Add form ---------- */
@@ -746,7 +734,7 @@
     $("#addForm").addEventListener("submit", function (e) {
       e.preventDefault();
       var fd = new FormData(e.target);
-      var ok = addSpot({
+      var res = addSpot({
         name: fd.get("name"),
         cuisine: fd.get("cuisine"),
         price: fd.get("price"),
@@ -754,10 +742,12 @@
         notes: fd.get("notes"),
         ratings: []
       });
-      if (ok) {
+      if (res === "ok") {
         e.target.reset();
         setAddOpen(false);
         toast("Added! Give it a rating ⭐");
+      } else if (res === "duplicate") {
+        toast("“" + String(fd.get("name")).trim() + "” is already on the list");
       } else {
         toast("Please enter a name");
       }
@@ -816,10 +806,7 @@
     });
     $("#acceptPick").addEventListener("click", function () {
       var w = roulette.winner;
-      if (w) {
-        var s = findSpot(w.id);
-        if (s) { s.visits = Math.max(0, s.visits || 0) + 1; save(); render(); }
-      }
+      if (w) store.incrementVisit(w.id);
       closeRoulette();
       if (w) toast("Enjoy lunch at " + w.name + "! 🍴");
     });
@@ -845,7 +832,7 @@
     $("#userPill").addEventListener("click", openNameModal);
     $("#nameForm").addEventListener("submit", function (e) {
       e.preventDefault();
-      setUser($("#nameInput").value);
+      setMyName($("#nameInput").value);
     });
     $$("#nameModal [data-close-name]").forEach(function (el) {
       el.addEventListener("click", closeNameModal);
@@ -862,17 +849,197 @@
     });
   }
 
+  /* ---------- Data backends (stores) ---------- */
+  function onData(data) {
+    state.spots = (data && data.spots) || [];
+    state.me = (data && data.me) || { id: "", name: "" };
+    renderUser();
+    render();
+  }
+
+  function setFooter(shared) {
+    var f = $(".site-footer p");
+    if (!f) return;
+    f.textContent = shared
+      ? "🟢 Live-shared with your team — ratings and visits sync for everyone in real time."
+      : "Saved on this device. Add your Firebase keys in config.js to share live with colleagues.";
+  }
+
+  // ----- Local (this-device) store -----
+  function createLocalStore() {
+    var spots = [];
+    var me = { id: "", name: "" };
+    var cb = null;
+    function emit() { cb({ spots: spots.slice(), me: { id: me.id, name: me.name } }); }
+    function persist() { persistSpots(spots); persistMe(me); }
+    function find(id) { for (var i = 0; i < spots.length; i++) if (spots[i].id === id) return spots[i]; return null; }
+    return {
+      shared: false,
+      start: function (onChange) {
+        cb = onChange;
+        var loaded = loadSpots();
+        spots = (loaded && loaded.length) ? loaded : seedSpots().map(normalizeSpot).filter(Boolean);
+        me = loadMe();
+        // Re-key any legacy votes cast under my own name to my stable member id.
+        if (me.id && me.name) {
+          var legacyKey = "seed:" + me.name.toLowerCase();
+          spots.forEach(function (s) {
+            if (s.ratings[legacyKey]) { s.ratings[me.id] = { n: me.name, v: s.ratings[legacyKey].v }; delete s.ratings[legacyKey]; }
+          });
+        }
+        persist();
+        emit();
+        return Promise.resolve();
+      },
+      setMyName: function (name) {
+        if (!me.id) me.id = memberId();
+        me.name = name;
+        persist(); emit();
+        return Promise.resolve();
+      },
+      addSpot: function (spot) {
+        spot.id = uid(); spot.createdAt = Date.now();
+        spot.visits = Math.max(0, spot.visits || 0);
+        spot.ratings = spot.ratings || {};
+        spots.push(spot); persist(); emit();
+      },
+      deleteSpot: function (id) { spots = spots.filter(function (s) { return s.id !== id; }); persist(); emit(); },
+      setRating: function (id, value) { var s = find(id); if (!s) return; s.ratings[me.id] = { n: me.name, v: value }; persist(); emit(); },
+      clearRating: function (id) { var s = find(id); if (s && s.ratings[me.id]) { delete s.ratings[me.id]; persist(); emit(); } },
+      incrementVisit: function (id) { var s = find(id); if (s) { s.visits = Math.max(0, s.visits || 0) + 1; persist(); emit(); } },
+      importSpots: function (list) {
+        var added = 0, merged = 0;
+        list.forEach(function (s) {
+          var ex = null;
+          for (var i = 0; i < spots.length; i++) if (spots[i].name.toLowerCase() === s.name.toLowerCase()) { ex = spots[i]; break; }
+          if (ex) {
+            Object.keys(s.ratings).forEach(function (k) { ex.ratings[k] = s.ratings[k]; });
+            if (!ex.cuisine && s.cuisine) ex.cuisine = s.cuisine;
+            if (!ex.address && s.address) ex.address = s.address;
+            if (!ex.notes && s.notes) ex.notes = s.notes;
+            if (!ex.visits && s.visits) ex.visits = s.visits;
+            merged++;
+          } else { s.id = uid(); spots.push(s); added++; }
+        });
+        persist(); emit();
+        return { added: added, merged: merged };
+      }
+    };
+  }
+
+  // ----- Firebase (shared, realtime) store -----
+  function firebaseConfig() {
+    var c = window.LUNCH_CONFIG && window.LUNCH_CONFIG.firebase;
+    if (c && c.apiKey && c.projectId && c.appId) return c;
+    return null;
+  }
+
+  function createFirebaseStore(cfg) {
+    var fs = null, db = null, me = { id: "", name: "" }, spotsCache = [], cb = null;
+    function emit() { if (cb) cb({ spots: spotsCache.slice(), me: { id: me.id, name: me.name } }); }
+    function spotRef(id) { return fs.doc(db, "spots", id); }
+    return {
+      shared: true,
+      start: function (onChange) {
+        cb = onChange;
+        return (async function () {
+          var V = "https://www.gstatic.com/firebasejs/10.12.2/";
+          var appMod = await import(V + "firebase-app.js");
+          fs = await import(V + "firebase-firestore.js");
+          var authMod = await import(V + "firebase-auth.js");
+          var app = appMod.initializeApp(cfg);
+          db = fs.getFirestore(app);
+          var auth = authMod.getAuth(app);
+          await authMod.setPersistence(auth, authMod.browserLocalPersistence).catch(function () {});
+          await authMod.signInAnonymously(auth);
+          var user = await new Promise(function (res) {
+            var off = authMod.onAuthStateChanged(auth, function (u) { if (u) { off(); res(u); } });
+          });
+          me.id = user.uid;
+          try {
+            var pdoc = await fs.getDoc(fs.doc(db, "people", me.id));
+            if (pdoc.exists()) me.name = String(pdoc.data().name || "");
+          } catch (e) {}
+          fs.onSnapshot(fs.collection(db, "spots"), function (snap) {
+            spotsCache = snap.docs.map(function (d) {
+              var data = d.data() || {};
+              if (data.createdAt && typeof data.createdAt.toMillis === "function") data.createdAt = data.createdAt.toMillis();
+              return normalizeSpot({
+                id: d.id, name: data.name, cuisine: data.cuisine, price: data.price,
+                address: data.address, notes: data.notes, ratings: data.ratings || {},
+                visits: data.visits, createdAt: data.createdAt
+              });
+            }).filter(Boolean);
+            emit();
+          }, function (err) { console.error("spots snapshot", err); toast("Sync error — check Firestore rules"); });
+          emit();
+        })();
+      },
+      setMyName: function (name) {
+        me.name = name;
+        emit();
+        return fs.setDoc(fs.doc(db, "people", me.id), { name: name, updatedAt: fs.serverTimestamp() }, { merge: true })
+          .catch(function (e) { console.error(e); toast("Couldn't save your name"); });
+      },
+      addSpot: function (spot) {
+        return fs.setDoc(fs.doc(db, "spots", spotDocId(spot.name)), {
+          name: spot.name, cuisine: spot.cuisine, price: spot.price,
+          address: spot.address, notes: spot.notes, visits: 0, ratings: {},
+          createdAt: fs.serverTimestamp()
+        }).catch(function (e) { console.error(e); toast("Couldn't add spot"); });
+      },
+      deleteSpot: function (id) { return fs.deleteDoc(spotRef(id)).catch(function (e) { console.error(e); toast("Couldn't delete"); }); },
+      setRating: function (id, value) {
+        var u = {}; u["ratings." + me.id] = { n: me.name, v: value };
+        return fs.updateDoc(spotRef(id), u).catch(function (e) { console.error(e); toast("Couldn't save rating"); });
+      },
+      clearRating: function (id) {
+        var u = {}; u["ratings." + me.id] = fs.deleteField();
+        return fs.updateDoc(spotRef(id), u).catch(function (e) { console.error(e); });
+      },
+      incrementVisit: function (id) {
+        return fs.updateDoc(spotRef(id), { visits: fs.increment(1) }).catch(function (e) { console.error(e); });
+      },
+      importSpots: function (list) {
+        var added = 0, merged = 0, ops = [];
+        list.forEach(function (s) {
+          var ex = null;
+          for (var i = 0; i < spotsCache.length; i++) if (spotsCache[i].name.toLowerCase() === s.name.toLowerCase()) { ex = spotsCache[i]; break; }
+          if (ex) {
+            var u = {};
+            Object.keys(s.ratings).forEach(function (k) { u["ratings." + k] = s.ratings[k]; });
+            if (Object.keys(u).length) ops.push(fs.updateDoc(spotRef(ex.id), u));
+            merged++;
+          } else {
+            ops.push(fs.setDoc(fs.doc(db, "spots", spotDocId(s.name)), {
+              name: s.name, cuisine: s.cuisine, price: s.price, address: s.address,
+              notes: s.notes, visits: s.visits || 0, ratings: s.ratings || {}, createdAt: fs.serverTimestamp()
+            }));
+            added++;
+          }
+        });
+        return Promise.all(ops).then(function () { return { added: added, merged: merged }; })
+          .catch(function (e) { console.error(e); toast("Some imports failed"); return { added: added, merged: merged }; });
+      }
+    };
+  }
+
   /* ---------- Init ---------- */
   function init() {
     initTheme();
-    state.user = loadUser();
-    var loaded = load();
-    state.spots = loaded && loaded.length ? loaded : seedSpots();
-    save(); // persist (also upgrades any legacy rating format in place)
     bindEvents();
-    setWeightMode(loadWeight()); // restore weighting preference + hint
+    setWeightMode(loadWeight());
+    var cfg = firebaseConfig();
+    store = cfg ? createFirebaseStore(cfg) : createLocalStore();
+    setFooter(!!cfg);
     renderUser();
-    render();
+    Promise.resolve(store.start(onData)).catch(function (e) {
+      console.error("Shared data failed, using local mode", e);
+      toast("Couldn't connect to shared data — using this device only");
+      store = createLocalStore();
+      setFooter(false);
+      store.start(onData);
+    });
   }
 
   if (document.readyState === "loading") {

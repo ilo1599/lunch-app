@@ -1,0 +1,28 @@
+rules_version = '2';
+
+// Firestore security rules for Lunch Roulette.
+// Paste these into Firebase console → Firestore Database → Rules → Publish.
+//
+// Anyone signed in (anonymous sign-in is enough) can read the shared list and
+// rate/add/edit spots. Each person can only write their OWN profile document.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Lightweight accounts: people/{uid} = { name, updatedAt }.
+    // A member may only create/edit their own profile.
+    match /people/{memberId} {
+      allow read: if signedIn();
+      allow write: if signedIn() && request.auth.uid == memberId;
+    }
+
+    // Shared lunch spots. Any signed-in colleague can read and edit.
+    match /spots/{spotId} {
+      allow read: if signedIn();
+      allow create, update, delete: if signedIn();
+    }
+  }
+}

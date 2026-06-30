@@ -146,6 +146,7 @@
 
   <footer class="site-footer">
     <p>Made for hungry teams in Rotterdam · Data is saved in your browser. Use Export to share with colleagues.</p>
+    <p class="footer-credit">Made with love by Ilia and his AI friend ❤️</p>
   </footer>
 
   <!-- Name / identity modal -->
@@ -154,9 +155,9 @@
     <div class="modal__dialog modal__dialog--sm" role="dialog" aria-modal="true" aria-labelledby="nameTitle">
       <button class="modal__close" data-close-name type="button" aria-label="Close">&times;</button>
       <h3 id="nameTitle" class="name-modal__title">Who's rating? 👋</h3>
-      <p class="name-help">Add your name so the team can see who rated each spot. It's saved on this device — switch names anytime to let a colleague add their opinion.</p>
+      <p class="name-help">Enter your full name so the team can see who rated each spot. No password needed — you'll be remembered on this device next time.</p>
       <form id="nameForm" class="name-form">
-        <input id="nameInput" class="name-input" type="text" maxlength="24" placeholder="Your name, e.g. Ilia" autocomplete="off" />
+        <input id="nameInput" class="name-input" type="text" maxlength="40" placeholder="Your full name, e.g. Ilia Pokrishchenko" autocomplete="name" />
         <button class="btn btn--primary" type="submit">Save</button>
       </form>
     </div>
@@ -186,6 +187,7 @@
   <!-- Confetti canvas -->
   <canvas id="confetti" class="confetti" aria-hidden="true"></canvas>
 
+  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -574,6 +574,7 @@ button { font-family: inherit; }
   color: var(--text-faint);
   font-size: 0.82rem;
 }
+.footer-credit { margin-top: 6px; font-size: 0.78rem; opacity: 0.85; }
 
 /* ---------- Modal / roulette ---------- */
 .modal {
